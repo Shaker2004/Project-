@@ -1,0 +1,1 @@
+Flow_ID,Src_IP,Dst_IP,Src_Port,Dst_Port,Protocol,Duration,Fwd_Packets,Bwd_Packets,Fwd_Bytes,Bwd_Bytes,Total_Bytes,Total_Packets,Min_Packet_Length,Max_Packet_Length,Mean_Packet_Length,Std_Packet_Length,Packet_Rate,Byte_Rate,Fwd_IAT_Mean,Fwd_IAT_Std,Bwd_IAT_Mean,Bwd_IAT_Std,Flow_IAT_Mean,Flow_IAT_Std,Flow_Idle_Time,TCP_Flags,Label,src_switch,dst_switch,window_seconds

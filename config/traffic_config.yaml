@@ -1,0 +1,162 @@
+# =============================================================================
+# traffic_config.yaml -- everything about traffic generation, capture windows,
+# and experiment repetition lives here. traffic/*.py reads this file; nothing
+# is hardcoded in the generator code so classes/ports/durations/repeats can
+# change without touching Python.
+# =============================================================================
+
+experiment:
+  output_root: "captures"          # captures/<class>/<Class>_<run>.pcap
+  stats_root: "results/ryu_stats"  # controller CSV output
+  metadata_log: "results/logs/experiment_log.csv"
+  window_seconds: 90               # duration generator runs per class per repeat
+                                    # (kept short for lab iteration; scale up for
+                                    # the real 1-hour-per-class schedule described
+                                    # in the original spec by raising this value)
+  gap_seconds: 5                   # idle gap between windows so flows don't overlap
+  repeats: 5                       # number of full class-cycles, each with a new seed
+  base_seed: 1000
+
+# Order matters only in that it defines one "cycle"; scheduler.py iterates this
+# list once per repeat, shuffled per-seed so class order isn't always identical
+# (avoids confounding class label with time-of-day artifacts in captured stats).
+classes:
+  - name: http
+    enabled: true
+    tool: python_http            # python_http | apache | ab
+    port: 8080
+    request_interval_sec: [0.5, 2.0]
+    request_paths: ["/index.html", "/data.json", "/img/large.jpg"]
+
+  - name: https
+    enabled: true
+    tool: python_http_tls
+    port: 8443
+    request_interval_sec: [0.5, 2.0]
+
+  - name: video
+    enabled: true    # assets/sample_video.mp4 is provided (synthetic test
+                      # pattern, see assets/README.md) -- safe to run as-is
+    tool: ffmpeg_rtp             # ffmpeg_rtp | vlc_rtsp
+    port: 5004
+    protocol: rtp_udp
+    bitrate_kbps: [800, 4000]
+    source_file: "assets/sample_video.mp4"
+
+  - name: voip
+    enabled: true
+    tool: sipp                   # sipp | ditg
+    sip_port: 5060
+    rtp_port_range: [10000, 10100]
+    call_rate_per_sec: 1
+    call_duration_sec: [10, 30]
+
+  - name: ftp
+    enabled: true
+    tool: vsftpd                 # vsftpd | lftp_client_only(fallback: pyftpdlib)
+    port: 2121
+    file_sizes_mb: [1, 10, 100, 1000]
+
+  - name: dns
+    enabled: true
+    tool: dnsmasq                # local authoritative test server + dig/nslookup client
+    port: 5353
+    query_interval_sec: [0.2, 1.0]
+    domains: ["test1.lab", "test2.lab", "svc.internal.lab"]
+
+  - name: ssh
+    enabled: true
+    tool: sshd
+    port: 2222
+    session_type: "interactive_burst"   # short command bursts, not bulk transfer
+
+  - name: bulk_tcp
+    enabled: true
+    tool: iperf3_tcp
+    port: 5201
+    parallel_streams: 4
+
+  - name: bulk_udp
+    enabled: true
+    tool: iperf3_udp
+    port: 5202
+    target_bandwidth_mbps: 50
+
+  - name: replay
+    enabled: false    # FIX (real gap found in review): assets/replay_pcaps/
+                       # is intentionally empty (see assets/README.md --
+                       # fabricating a fake "real capture" would defeat the
+                       # entire point of this class). Previously this class
+                       # was enabled by default with no real pcaps present,
+                       # so every scheduled replay window would silently
+                       # produce zero traffic (scheduler.py's per-class
+                       # try/except catches the FileNotFoundError and moves
+                       # on -- doesn't crash the run, but wastes that whole
+                       # window and is easy to miss in a long automated run).
+                       # Set this to true and populate replay_pcaps/ with
+                       # real captures before re-enabling.
+    tool: tcpreplay
+    source_pcap_dir: "assets/replay_pcaps"
+    speed_multiplier: 1.0
+
+# -----------------------------------------------------------------------------
+# Which switch interfaces get tcpdump'd. "all_switch_ports" mirrors every
+# switch-to-switch and switch-to-host port; use a subset for lighter capture
+# during development.
+# -----------------------------------------------------------------------------
+capture:
+  # Primary capture strategy: at the flow's own src/dst HOST endpoints, not
+  # switch ports. A packet crosses each host's access link exactly once no
+  # matter how many switches it transits, so this makes flow duplication
+  # structurally impossible rather than something to clean up after the fact.
+  # See capture/capture_manager.py module docstring.
+  canonical_endpoint: "dst"    # which of the two endpoint captures
+                                 # pcap_feature_extractor.py treats as ground
+                                 # truth; the other is kept only as a spare copy
+  snaplen: 96                  # bytes per packet; headers only, keeps files small
+  also_capture_core_links: false  # optional diagnostic-only extra capture of
+                                    # inter-switch links (e.g. to visually verify
+                                    # congestion injection hit the intended link).
+                                    # NEVER used as a feature-extraction input --
+                                    # pcap_feature_extractor.py always skips
+                                    # '__core_*' files regardless of this flag.
+  rotate: false
+
+ryu_stats:
+  poll_interval_sec: 5
+  collect: [port_stats, flow_stats, queue_stats]
+  # NEW: real delay/jitter/loss measurement for _build_link_metrics() (see
+  # ryu_app/link_quality.py and stats_and_forwarding.py's _probe_loop /
+  # _update_loss). Previously these three fields were read ENTIRELY from
+  # link_overrides below -- only `utilization` was ever measured live.
+  # Optional keys with safe defaults, so older configs without them still work.
+  link_probe_interval_sec: 2.0   # active RTT probe cadence per inter-switch edge
+  link_probe_ema_alpha: 0.3      # smoothing for the live one-way delay estimate
+  link_probe_jitter_window: 10   # rolling sample count for jitter_ms (stdev)
+
+# -----------------------------------------------------------------------------
+# Single source of truth for the online/serving classifier's early-flow
+# threshold. Used by:
+#   feature_extraction/pcap_feature_extractor.py --first-n-packets <this value>
+#     (to build the train/serve-consistent "early flow" dataset)
+#   online_classifier/flow_feature_accumulator.py FlowTable(min_packets_for_prediction=...)
+#     (to decide when a live flow has enough packets to classify)
+# Keeping this in one place, read by both sides, is what actually prevents the
+# threshold silently drifting apart again in the future.
+# -----------------------------------------------------------------------------
+online_classification:
+  min_packets_for_prediction: 8
+  flow_timeout_sec: 30
+  serving_port: 9091
+  # rl_bootstrap_max_packets: 16          # uncomment to override the
+                                           # min_packets_for_prediction + 8 default
+  # BUG FIX: previously a confirmed (src_mac, dst_mac) pair was excluded from
+  # decide_route() for the controller's ENTIRE LIFETIME once flow-modded --
+  # total training decisions plateaued at the number of distinct host pairs
+  # within the first few minutes of a run, never increasing again no matter
+  # how much longer the run continued (confirmed live: buffer_size/
+  # total_train_decisions frozen for the rest of a 20-minute run). This value
+  # controls how long (seconds) a pair stays confirmed before its next new
+  # flow is re-evaluated through decide_route() again. Set to 0 to restore
+  # the old permanent-forever behavior.
+  rl_reconfirm_interval_sec: 60

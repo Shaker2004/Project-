@@ -1,0 +1,34 @@
+Nodes (switches): 12
+Edges (inter-switch links): 18
+Degree sequence: [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+Min degree: 3, Max degree: 3
+Is connected: True
+Node connectivity (min switches to disconnect graph): 3
+Edge connectivity (min links to disconnect graph): 3
+Articulation points (single points of failure): NONE
+Bridges (single links whose loss disconnects graph): NONE
+Diameter: 4
+Radius: 4
+Average shortest path length: 2.182 hops
+
+--- Path redundancy across all 66 switch pairs ---
+Avg edge-disjoint paths per pair: 3.00
+Min edge-disjoint paths per pair: 3
+Avg simple paths per pair (capped at 20, cutoff=6 hops, NOT shortest paths specifically): 12.09
+Avg GENUINE shortest paths per pair (nx.all_shortest_paths, exact hop-count ties only): 2.27
+Pairs with only 1 genuine shortest path (no ECMP choice at hop-count level): 30 / 66
+
+--- Betweenness centrality (shortest-path load concentration) ---
+  s3: 0.118
+  s1: 0.118
+  s2: 0.118
+  s4: 0.118
+  s5: 0.118
+  s6: 0.118
+  s7: 0.118
+  s8: 0.118
+  s9: 0.118
+  s10: 0.118
+  s11: 0.118
+  s12: 0.118
+Betweenness spread (max-min): 0.000 (balanced)

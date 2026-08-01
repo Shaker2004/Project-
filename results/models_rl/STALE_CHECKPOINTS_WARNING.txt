@@ -1,0 +1,18 @@
+FIX (baseline/live-routing methodology mismatch, see config/rl_config.yaml
+paths.ranking_weight and rl/precomputed_paths.json):
+
+The 6 checkpoints in this directory (dqn_ep50/100/150_online.npz and
+their _target.npz counterparts) were trained BEFORE config/rl_config.yaml's
+paths.ranking_weight was changed from "hop_count" to "delay_ms" and
+rl/precomputed_paths.json was regenerated to match.
+
+Candidate-path indices for 124 of the 132 switch pairs point to a
+DIFFERENT physical path under the new (delay_ms-ranked) cache than they
+did when these checkpoints were trained (hop_count-ranked). An action
+these checkpoints learned to output for a given state (e.g. "action=2")
+no longer corresponds to the same route it was trained against.
+
+Do not deploy these checkpoints with --policy dqn against the current
+rl/precomputed_paths.json. Retrain from scratch with
+`python3 rl/train_dqn.py --rl-config config/rl_config.yaml` before any
+further live or offline evaluation.

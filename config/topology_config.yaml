@@ -1,0 +1,125 @@
+# =============================================================================
+# topology_config.yaml
+# Single source of truth for the SDN lab topology.
+# Nothing about switch count, host count, or link parameters is hardcoded in
+# topology/topo.py -- everything is read from this file, so the lab scales
+# by editing YAML only.
+# =============================================================================
+
+network:
+  name: "mesh12"
+  num_switches: 12
+  hosts_per_switch: 2          # -> 24 hosts total
+  controller:
+    ip: "127.0.0.1"
+    port: 6653
+    # BUG FIX (found while building experiments/e2e_pipeline_test.py for
+    # code-review finding #2, "no full E2E proof on Mininet/Ryu"): this was
+    # 6633. Every script that actually launches ryu-manager against this
+    # topology (experiments/mininet_ab_test.py, train_dqn_mininet.py,
+    # compare_rl_dijkstra_hops_mininet.py, and now e2e_pipeline_test.py)
+    # hardcodes OFP_PORT = 6653 (Ryu's own default --ofp-tcp-listen-port,
+    # and the current IANA-assigned OpenFlow port). mininet_ab_test.py and
+    # compare_rl_dijkstra_hops_mininet.py both pass controller_port=OFP_PORT
+    # explicitly into topology/topo.py::build_network(), so they never hit
+    # this value. train_dqn_mininet.py does NOT: it drives Mininet purely
+    # through traffic/scheduler.py::run_experiment(), which calls
+    # build_network(topo_cfg) with no port override -- so it silently fell
+    # back to whatever was configured here. With this file saying 6633 and
+    # ryu-manager listening on 6653, every OVS switch's RemoteController
+    # would fail to connect: no OpenFlow handshake, no packet_in events, no
+    # classification, no routing decisions, no flow installs -- a live run
+    # would build a topology that can never talk to its own controller.
+    # Proof: `grep -rn "6653\|6633"` across the repo showed
+    # config/topology_config.yaml was the ONLY place still saying 6633;
+    # every .py that launches ryu-manager already assumes 6653. No test
+    # exercises this value (`grep -rn "6633" tests/` -- no hits), so nothing
+    # depended on the stale default.
+    protocol: "OpenFlow13"
+
+# -----------------------------------------------------------------------------
+# Inter-switch topology: circulant graph C12(1,3)
+#   ring edges  : s_i -- s_(i+1)                for i = 1..12 (mod 12)
+#   chord edges : s_i -- s_(i+3)                for i = 1,3,5,7,9,11
+# Result: every switch has degree exactly 3, graph is 3-edge-connected and
+# 3-vertex-connected (biconnected with margin), no articulation point / bridge,
+# i.e. no single link or single switch failure can partition the network.
+# This is generated programmatically in topology/topo.py from the two rules
+# below (kept here so the *pattern*, not just switch count, is config-driven).
+# -----------------------------------------------------------------------------
+switch_links:
+  pattern: "circulant"
+  ring_step: 1
+  chord_step: 3
+  chord_stride: 2      # apply chord from every 2nd node (1,3,5,7,9,11) -> each
+                        # switch touched by exactly one chord => uniform degree 3
+
+# -----------------------------------------------------------------------------
+# Default link profile applied to every inter-switch link unless overridden
+# in `link_overrides` below. Values are intentionally heterogeneous in
+# `link_overrides` to avoid a symmetric network where every path performs
+# identically (which would give an RL agent nothing to learn).
+# -----------------------------------------------------------------------------
+default_link:
+  bandwidth_mbps: 100
+  delay_ms: 5
+  jitter_ms: 1
+  loss_percent: 0.0
+  queue_size_packets: 100
+
+# Per-link overrides: create heterogeneous capacity/latency so that
+# shortest-hop-count paths are not always the best paths (forces the RL
+# agent and the traffic-aware router to actually trade off hops vs. quality).
+# Keys are "sX-sY" and must match an edge that exists in switch_links pattern.
+link_overrides:
+  s1-s2:   { bandwidth_mbps: 20,  delay_ms: 30, jitter_ms: 4, loss_percent: 1.0, queue_size_packets: 40 }   # deliberate bottleneck
+  s4-s5:   { bandwidth_mbps: 15,  delay_ms: 25, jitter_ms: 5, loss_percent: 1.5, queue_size_packets: 30 }   # deliberate bottleneck
+  s7-s8:   { bandwidth_mbps: 200, delay_ms: 2,  jitter_ms: 0.5, loss_percent: 0.0, queue_size_packets: 200 } # fast path
+  s10-s11: { bandwidth_mbps: 200, delay_ms: 2,  jitter_ms: 0.5, loss_percent: 0.0, queue_size_packets: 200 } # fast path
+  s1-s4:   { bandwidth_mbps: 50,  delay_ms: 12, jitter_ms: 2, loss_percent: 0.3, queue_size_packets: 80 }
+  s3-s6:   { bandwidth_mbps: 50,  delay_ms: 12, jitter_ms: 2, loss_percent: 0.3, queue_size_packets: 80 }
+  s5-s8:   { bandwidth_mbps: 50,  delay_ms: 12, jitter_ms: 2, loss_percent: 0.3, queue_size_packets: 80 }
+  s7-s10:  { bandwidth_mbps: 50,  delay_ms: 12, jitter_ms: 2, loss_percent: 0.3, queue_size_packets: 80 }
+  s9-s12:  { bandwidth_mbps: 50,  delay_ms: 12, jitter_ms: 2, loss_percent: 0.3, queue_size_packets: 80 }
+  s11-s2:  { bandwidth_mbps: 50,  delay_ms: 12, jitter_ms: 2, loss_percent: 0.3, queue_size_packets: 80 }
+
+# Host-facing (edge) links: uniform, generous, so bottlenecks are always in
+# the core (realistic access-network assumption).
+host_link:
+  bandwidth_mbps: 100
+  delay_ms: 1
+  jitter_ms: 0.2
+  loss_percent: 0.0
+  queue_size_packets: 100
+
+# -----------------------------------------------------------------------------
+# Congestion-injection schedule used by traffic/congestion_injector.py during
+# experiments, so the environment the RL agent sees is non-stationary.
+# -----------------------------------------------------------------------------
+congestion_injection:
+  enabled: true
+  mechanisms:
+    - type: "background_iperf"
+      target_links: ["s1-s2", "s4-s5"]
+      interval_sec: [60, 180]        # random on/off window
+      bandwidth_share_percent: [40, 90]
+    - type: "temporary_bottleneck"
+      description: "randomly halve bandwidth_mbps on a random core link for a window"
+      probability_per_cycle: 0.15
+      duration_sec: [30, 120]
+      bandwidth_reduction_percent: [50, 80]
+    - type: "queue_buildup"
+      description: "burst UDP to fill queue_size_packets on a target link"
+      target_links: ["s7-s8", "s10-s11"]
+      burst_pps: [2000, 6000]
+      duration_sec: [10, 40]
+
+# -----------------------------------------------------------------------------
+# Traffic-source placement: automatically spread across switches to maximize
+# path diversity (used by traffic/host_allocator.py).
+# -----------------------------------------------------------------------------
+traffic_placement:
+  strategy: "max_switch_distance"   # pick host pairs whose home switches are
+                                     # graph-distance >= min_hop_distance apart
+  min_hop_distance: 2
+  classes: [http, https, video, voip, ftp, dns, ssh, bulk_tcp, bulk_udp, replay]

@@ -1,0 +1,5 @@
+Note: RandomForest.joblib was intentionally removed from this package (was 19-26MB,
+trained only on synthetic test-fixture data from tests/generate_synthetic_features.py --
+regenerate it for free by re-running ml/train_classifiers.py, see docs/pipeline_design.md).
+All other trained model artifacts (DecisionTree/KNN/MLP/NaiveBayes/SVM/scaler/label metadata)
+are kept as small proof-of-execution artifacts.

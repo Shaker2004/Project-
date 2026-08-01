@@ -1,0 +1,4 @@
+timestamp,predicted_label,confidence,five_tuple
+1784597775.9097197,bulk_udp,0.37,
+1784597775.9504538,dns,1.0,
+1784598371.3299837,dns,1.0,

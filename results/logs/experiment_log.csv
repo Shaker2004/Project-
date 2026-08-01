@@ -1,0 +1,11 @@
+run_id,class,seed,src_host,dst_host,src_switch,dst_switch,start_ts,end_ts,window_seconds,pcap_prefix
+http_001,http,42,h1,h2,s1,s2,0,100,100,http_001
+https_001,https,42,h1,h2,s1,s2,0,100,100,https_001
+video_001,video,42,h1,h2,s1,s2,0,100,100,video_001
+voip_001,voip,42,h1,h2,s1,s2,0,100,100,voip_001
+ftp_001,ftp,42,h1,h2,s1,s2,0,100,100,ftp_001
+dns_001,dns,42,h1,h2,s1,s2,0,100,100,dns_001
+ssh_001,ssh,42,h1,h2,s1,s2,0,100,100,ssh_001
+bulk_tcp_001,bulk_tcp,42,h1,h2,s1,s2,0,100,100,bulk_tcp_001
+bulk_udp_001,bulk_udp,42,h1,h2,s1,s2,0,100,100,bulk_udp_001
+replay_001,replay,42,h1,h2,s1,s2,0,100,100,replay_001

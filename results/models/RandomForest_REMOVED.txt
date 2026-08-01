@@ -1,0 +1,2 @@
+Note: RandomForest.joblib intentionally removed (was 19-26MB, trained only on
+synthetic test-fixture data). Regenerate for free: python3 ml/train_classifiers.py

@@ -1,0 +1,446 @@
+# =============================================================================
+# rl_config.yaml -- single source of truth for the DQN environment. Read by
+# rl/path_precompute.py, rl/state_builder.py, rl/reward.py, rl/env.py, and
+# the Ryu-side bridge (ryu_app/rl_bridge.py) so the state/action/reward
+# contract can never silently drift between training and live deployment --
+# same discipline applied to the classifier's train/serve skew fix.
+# =============================================================================
+
+paths:
+  k_paths: 3                      # candidate paths per (src_switch, dst_switch)
+                                   # pair; DQN action space size = k_paths, fixed
+                                   # regardless of which SD pair is being routed
+                                   # (same convention as the reference ns-3 DRSIR
+                                   # project in docs/rl_design.md's Sec.2 credits)
+  ranking_weight: "delay_ms"       # how the k candidates are pre-ranked/selected
+                                   # from all simple paths up to cutoff; the DQN
+                                   # then picks among these k by INDEX, not by
+                                   # re-deriving paths at decision time.
+                                   # FIX (baseline/live-routing methodology
+                                   # mismatch): must match
+                                   # ryu_app/stats_and_forwarding.py::
+                                   # shortest_path()'s live weight ("delay_ms"),
+                                   # or candidate_paths[0] here (used
+                                   # everywhere as "the Dijkstra baseline" --
+                                   # rl/agent_server.py's ShortestHopPolicy,
+                                   # /feedback's baseline_reward, the circuit
+                                   # breaker, rl/train_dqn.py's
+                                   # dijkstra_like_policy, rl/compare_dqn_vs_
+                                   # dijkstra.py, rl/evaluate_live.py) silently
+                                   # stops being the path the live controller
+                                   # actually installs. Was "hop_count", which
+                                   # only coincides with delay-weighted
+                                   # Dijkstra when every link has equal delay.
+                                   # Changing this value requires regenerating
+                                   # rl/precomputed_paths.json (rerun
+                                   # rl/path_precompute.py) and invalidates
+                                   # any checkpoint trained under the old
+                                   # ranking (index 0 no longer refers to the
+                                   # same physical path).
+  cutoff_hops: 6                   # matches topology diameter(4) + margin;
+                                   # see docs/topology_design.md Section 2
+  cache_path: "rl/precomputed_paths.json"
+
+# -----------------------------------------------------------------------------
+# State vector contract. ANY change here invalidates existing trained models
+# (input dimension changes) -- bump `state.version` when changed so
+# rl/env.py and serving code can refuse to load a mismatched checkpoint
+# rather than silently feeding a network the wrong-shaped input.
+# -----------------------------------------------------------------------------
+state:
+  version: 1
+  traffic_classes:   # MUST match traffic_config.yaml's `classes` names/order
+                      # exactly -- this is the same canonical-order contract
+                      # ml/train_classifiers.py's canonical_class_list() uses,
+                      # reused here rather than redefined, so the classifier's
+                      # class index and the state vector's one-hot slot for
+                      # that class are guaranteed to agree.
+    source: "config/traffic_config.yaml#classes"
+  per_path_features: ["bottleneck_bandwidth_norm", "total_delay_norm",
+                       "total_loss_norm", "jitter_norm", "utilization_norm"]
+  include_classifier_confidence: true
+  include_hop_count_norm: true
+  normalization: "minmax_per_episode"   # each episode/decision normalizes
+                                         # path features against the OTHER
+                                         # candidate paths for that same SD
+                                         # pair (matches DRSIR Eq. — see
+                                         # docs/rl_design.md), not against a
+                                         # fixed global scale, since link
+                                         # capacities differ 20x across the
+                                         # heterogeneous topology (Section 3
+                                         # of docs/topology_design.md)
+
+# -----------------------------------------------------------------------------
+# Reward: per-traffic-class weights on [bandwidth, delay, loss, jitter, hops].
+# This is what encodes the spec's class-dependent routing priorities (video->
+# low delay/loss, voip->low delay/jitter, ftp->high throughput, dns->shortest
+# path, http/https->balanced) as NUMBERS instead of if/else branching in code.
+# Agent MAXIMIZES reward = -(weighted normalized cost), see rl/reward.py.
+# -----------------------------------------------------------------------------
+reward:
+  weights:
+    # [bandwidth, delay, loss, jitter, hop_count] -- bandwidth weight applies
+    # to (1 - bandwidth_norm) i.e. rewards HIGH available bandwidth
+    video:     [0.15, 0.35, 0.30, 0.20, 0.00]
+    voip:      [0.05, 0.40, 0.15, 0.40, 0.00]
+    ftp:       [0.55, 0.10, 0.15, 0.00, 0.20]
+    bulk_tcp:  [0.55, 0.10, 0.15, 0.00, 0.20]
+    bulk_udp:  [0.50, 0.10, 0.20, 0.00, 0.20]
+    dns:       [0.05, 0.15, 0.10, 0.00, 0.70]
+    http:      [0.25, 0.25, 0.25, 0.00, 0.25]
+    https:     [0.25, 0.25, 0.25, 0.00, 0.25]
+    ssh:       [0.15, 0.35, 0.20, 0.10, 0.20]
+    replay:    [0.30, 0.25, 0.25, 0.10, 0.10]
+  default_weights: [0.25, 0.25, 0.25, 0.10, 0.15]  # used if classifier
+                                                     # confidence < min_confidence
+  min_confidence: 0.4       # below this, treat as "unknown" -> default_weights,
+                             # i.e. don't let a low-confidence misclassification
+                             # push the agent toward a specialized-but-wrong policy
+  congestion_penalty: 1.5   # extra multiplicative penalty applied to the cost
+                             # if the chosen path's post-decision utilization
+                             # (Section state.per_path_features) exceeds this
+                             # threshold -- discourages the agent from picking
+                             # a path that LOOKS ok now but tips into congestion
+  congestion_utilization_threshold: 0.85
+
+episode:
+  mode: "offline_replay"        # offline_replay | live -- see rl/env.py and
+                                 # docs/rl_design.md Section 5
+  steps_per_episode: 200        # number of routing decisions (flows) per
+                                 # training episode -- a TRAINING construct
+                                 # only; live deployment (episode.mode=live)
+                                 # loops indefinitely and this is unused there
+  flow_arrival_classes_distribution: "uniform"  # uniform | traffic_config_weighted
+  seed_base: 5000
+
+  # ---------------------------------------------------------------------------
+  # classifier_confidence source during offline_replay (rl/env.py's
+  # _sample_flow -> _sample_simulated_confidence). ACKNOWLEDGED SIMPLIFICATION
+  # (docs/rl_design.md Section 5.3 / Section 8 item 2, "Still open"): there is
+  # no real classifier in the offline training loop, so this value has always
+  # been synthetic. This block makes that fact explicit and controllable
+  # instead of a hard-coded, config-invisible constant, and gives env.py an
+  # actual switch to flip once real data exists -- see confidence_source.
+  #
+  #   "simulated" (default, and the ONLY currently-supported value): draw
+  #       classifier_confidence per flow from simulated_confidence.distribution
+  #       below. rl/env.py tags every info dict from step()/reset() with
+  #       confidence_source="simulated" so training logs/checkpoints/results
+  #       produced under this mode can always be identified and reported as
+  #       "trained against simulated confidence, not measured classifier
+  #       output" -- never presented as if measured on real classification.
+  #   "replayed": resample classifier_confidence from real, captured
+  #       results/logs/online_predictions.csv rows (written by
+  #       online_classifier/serving_api.py's _log_prediction) instead of
+  #       simulating them. IMPLEMENTED (previously not supported -- see
+  #       docs/rl_design.md Section 5.3 / Section 8 item 2, now fixed):
+  #       rl/env.py's _load_replayed_confidence() groups real logged
+  #       confidences by predicted_label (== traffic_class) and
+  #       _sample_replayed_confidence() draws one per flow, matching the
+  #       flow's own traffic_class where enough real samples exist for that
+  #       class (>= replayed_confidence.min_samples_per_class), and falling
+  #       back to the pooled cross-class distribution otherwise (see
+  #       replayed_confidence.fallback_when_class_missing) -- the fallback is
+  #       always tagged in the per-flow confidence_source
+  #       ("replayed_global_fallback" vs "replayed") so logs/checkpoints can
+  #       never present a fallback-pooled draw as if it were a real
+  #       per-class measurement.
+  #       STILL GATED ON REAL DATA VOLUME: as of this repo,
+  #       online_predictions.csv holds only 3 synthetic-test rows -- nowhere
+  #       near replayed_confidence.min_total_samples. rl/env.py still raises
+  #       immediately (fail loudly, not a silent fallback to "simulated") if
+  #       "replayed" is selected before that log has been populated with
+  #       enough real captures (run the live classifier serving stack
+  #       against real/replayed traffic to accumulate rows first).
+  confidence_source: "simulated"
+  simulated_confidence:
+    distribution: "triangular"  # only "triangular" implemented; kept as an
+                                 # explicit field (not just hardcoded shape)
+                                 # so the shape is a config decision, not an
+                                 # invisible constant buried in env.py
+    low: 0.0
+    high: 1.0
+    mode: 0.85                  # skewed toward high confidence -- a
+                                 # reasonably-trained classifier should
+                                 # usually be confident; occasional
+                                 # low-confidence draws let the agent
+                                 # practice the default_weights fallback path
+                                 # (see reward.min_confidence) too
+
+  # ---------------------------------------------------------------------------
+  # classifier_confidence source when episode.confidence_source="replayed"
+  # (rl/env.py's _load_replayed_confidence / _sample_replayed_confidence).
+  # Only consulted when confidence_source="replayed"; has zero effect on the
+  # default "simulated" mode above.
+  # ---------------------------------------------------------------------------
+  replayed_confidence:
+    log_path: "results/logs/online_predictions.csv"  # written by
+                                                        # online_classifier/
+                                                        # serving_api.py's
+                                                        # _log_prediction;
+                                                        # columns: timestamp,
+                                                        # predicted_label,
+                                                        # confidence,
+                                                        # five_tuple
+    min_total_samples: 100      # minimum REAL rows (any class) required in
+                                 # log_path before confidence_source="replayed"
+                                 # is allowed to run at all -- below this,
+                                 # env.py raises rather than resampling from
+                                 # too small/noisy a real sample
+    min_samples_per_class: 30   # minimum real rows for a SPECIFIC traffic
+                                 # class before that class's own pool is used;
+                                 # classes below this threshold (including
+                                 # zero rows) use the fallback below instead,
+                                 # never a too-small per-class pool
+    fallback_when_class_missing: "global_pool"  # global_pool | error
+                                 # global_pool: resample from ALL classes'
+                                 #   pooled real confidences instead (still
+                                 #   real measured data, just not class-
+                                 #   specific) -- flow's confidence_source is
+                                 #   tagged "replayed_global_fallback" so this
+                                 #   is never confused with a real per-class
+                                 #   measurement downstream
+                                 # error: raise immediately instead of
+                                 #   falling back, for callers that require
+                                 #   strict per-class provenance
+
+# -----------------------------------------------------------------------------
+# Training-time network proxy (rl/link_state_simulator.py). NOT a substitute
+# for the real Ryu port/queue stats used in episode.mode=live -- documented
+# explicitly in docs/rl_design.md Section 5 as an approximation, same
+# transparency standard as the pipeline's synthetic-data test fixtures.
+# -----------------------------------------------------------------------------
+link_simulator:
+  utilization_decay_per_step: 0.15   # fraction of prior-step utilization that
+                                       # naturally drains per routing decision
+                                       # (models flow completion/departure)
+  base_link_config: "config/topology_config.yaml"  # link bw/delay/loss/queue
+                                                      # come from the SAME
+                                                      # config the real
+                                                      # topology uses -- no
+                                                      # separate/divergent
+                                                      # numbers to keep in sync
+  congestion_injection_enabled: true   # reuses topology_config.yaml's
+                                        # congestion_injection schedule,
+                                        # replayed stochastically per episode
+
+# -----------------------------------------------------------------------------
+# Ryu-side integration contract (ryu_app/rl_bridge.py + rl/agent_server.py).
+# Mirrors online_classifier/serving_api.py's separate-process design for the
+# same reason: Ryu's event loop must not block on inference.
+# -----------------------------------------------------------------------------
+ryu_integration:
+  agent_server_port: 9092
+  decision_endpoint: "/route"
+  decision_timeout_ms: 200        # if the agent server doesn't respond in
+                                    # time, ryu_app falls back to the existing
+                                    # Dijkstra shortest_path() -- routing must
+                                    # never stall waiting on the RL agent
+  fallback_policy: "dijkstra"     # dijkstra | ecmp | first_candidate_path
+  log_decisions_path: "results/logs/rl_decisions.csv"
+
+# -----------------------------------------------------------------------------
+# Double DQN + target network + Prioritized Experience Replay hyperparameters.
+# state_dim/action_dim are DERIVED from `state` and `paths` sections above at
+# agent construction time (rl/train_dqn.py), never hardcoded here, so the
+# frozen state/action contract stays the single source of truth.
+# -----------------------------------------------------------------------------
+dqn:
+  hidden_layers: [128, 128]
+  learning_rate: 0.001
+  gamma: 0.95                       # discount factor; episodes are 200 steps
+                                     # (short/task-like, not long-horizon), so
+                                     # a moderately high but not extreme gamma
+  batch_size: 64
+  replay_buffer_capacity: 20000
+  min_buffer_size_before_training: 500   # let the buffer fill a bit before
+                                           # training starts, so early PER
+                                           # sampling isn't dominated by a
+                                           # handful of transitions
+  target_update_every: 200          # hard target-network sync interval,
+                                     # in TRAINING steps (not env steps)
+  epsilon_start: 1.0
+  epsilon_end: 0.05
+  epsilon_decay_steps: 15000        # env steps, not episodes
+  per_alpha: 0.6                    # prioritization strength (Schaul et al.
+                                     # recommend 0.6 for proportional PER)
+  per_beta_start: 0.4
+  per_beta_frames: 15000            # anneal beta to 1.0 over this many
+                                     # training (sample()) calls
+  per_epsilon: 0.000001             # small constant added to |TD-error| so
+                                     # zero-error transitions still have a
+                                     # nonzero chance of being resampled
+  train_every_n_env_steps: 1        # how often to call agent.train_step()
+                                     # relative to environment steps
+  checkpoint_dir: "results/models_rl"
+  checkpoint_every_episodes: 50
+  eval_every_episodes: 20
+  eval_episodes: 5                  # episodes run greedy (epsilon=0) for
+                                     # evaluation logging, separate from
+                                     # training episodes
+  total_training_episodes: 500
+  log_path: "results/logs/dqn_training_log.csv"
+
+# -----------------------------------------------------------------------------
+# Online (live) training, see online-training-plan.md. Only used when
+# agent_server.py is run with --policy dqn_live -- the offline-only
+# `dqn` policy above and rl/train_dqn.py are completely unaffected by this
+# section. Answers step-0's 4 design questions concretely:
+#   1. "next state ready" = feedback_delay_sec after the routing decision.
+#   2. reward computed from link_metrics measured AT that later moment
+#      (post-decision), never the metrics used to make the decision.
+#   3. replay buffer + epsilon live inside agent_server.py's single
+#      long-lived DoubleDQNAgent process (rl/agent_server.py `STATE`),
+#      never inside the stateless Flask request itself.
+#   4. mode is one flag (`STATE["mode"]`, GET/POST /mode), single source of
+#      truth for both exploration on/off and learning on/off.
+# -----------------------------------------------------------------------------
+online_training:
+  feedback_delay_sec: 2.0          # Δt between a routing decision and
+                                    # re-measuring the path's real effect
+                                    # (rl/feedback_loop.py); short enough to
+                                    # still reflect THIS decision, long
+                                    # enough for the flow's own traffic to
+                                    # have actually shaped the link stats
+  feedback_post_timeout_sec: 2.0   # BUG FIX: the /feedback POST used to
+                                    # reuse ryu_integration.decision_timeout_ms
+                                    # (200ms) -- a budget sized for the
+                                    # time-critical /route call on Ryu's hot
+                                    # path. /feedback is NOT on that hot path
+                                    # (it fires feedback_delay_sec after the
+                                    # decision, from an independent
+                                    # timer/greenlet), so reusing the same
+                                    # tight timeout risked dropping valid
+                                    # feedback (and therefore replay-buffer
+                                    # transitions) under real Mininet/Ryu
+                                    # load, with no retry -- just a logged
+                                    # warning (rl/feedback_loop.py). Given its
+                                    # own, more forgiving budget instead.
+  decision_ttl_sec: 30             # pending decisions older than this with
+                                    # no /feedback received are dropped from
+                                    # agent_server's in-memory table (a lost
+                                    # feedback POST must not leak memory
+                                    # forever)
+  warm_start_checkpoint: null      # path PREFIX (e.g.
+                                    # "results/models_rl/dqn_ep500", no
+                                    # _online/_target suffix) of the
+                                    # offline-trained (500-episode) model to
+                                    # load as the live agent's starting
+                                    # point -- per the plan, live training
+                                    # must NOT start from a randomly
+                                    # initialized network
+  epsilon_live_start: 0.08         # deliberately far below the offline
+                                    # epsilon_start=1.0: live exploration
+                                    # routes REAL traffic (voip/video/etc),
+                                    # so wide random exploration has a real
+                                    # user-facing cost the offline simulator
+                                    # never had
+  epsilon_live_end: 0.01
+  epsilon_live_decay_steps: 20000  # live env steps, separate counter from
+                                    # the offline agent's env_step_count
+  sensitive_classes: ["voip", "video"]   # extra epsilon cap for
+                                          # latency/jitter-sensitive classes
+  sensitive_epsilon_cap: 0.03            # effective epsilon for those
+                                          # classes is min(epsilon, this cap)
+                                          # regardless of the live schedule
+                                          # above -- optional decision
+                                          # flagged in the plan as something
+                                          # to confirm before relying on it
+  circuit_breaker:                 # PRODUCTION-ONLY (agent_server.py only
+                                    # evaluates this when STATE["mode"] ==
+                                    # "production"). Mininet "train"/"test"
+                                    # never trip it or get auto-paused.
+    enabled: true
+    window: 40                     # number of most recent /feedback
+                                    # transitions to average over
+    min_samples: 20                # don't evaluate the breaker until the
+                                    # window has at least this many samples
+                                    # (avoid tripping on noise early on)
+    reward_gap_threshold: 0.15     # if mean(rl_reward - dijkstra_baseline_
+                                    # reward) over the window drops below
+                                    # -reward_gap_threshold, auto-set
+                                    # STATE["production_paused"] = True (stop
+                                    # exploring/learning, keep serving
+                                    # greedily, WITHOUT leaving "production"
+                                    # mode) until manually cleared via
+                                    # POST /mode {"production_paused": false}
+  traffic_rollout:                 # PRODUCTION-ONLY (agent_server.py's
+                                    # /route only consults this when
+                                    # STATE["mode"] == "production"). Mininet
+                                    # "train"/"test" always route 100% of
+                                    # flows through the DQN -- gates what
+                                    # FRACTION of PRODUCTION flows the
+                                    # dqn_live policy actually decides (the
+                                    # rest get ShortestHopPolicy/Dijkstra
+                                    # directly, no exploration risk, no
+                                    # feedback/training transition), and
+                                    # grows that fraction only once the live
+                                    # agent has demonstrated it isn't worse
+                                    # than the baseline.
+    enabled: true
+    start_percent: 15               # % of dqn_live-eligible PRODUCTION flows
+                                     # actually routed by the live agent at
+                                     # startup
+    max_percent: 100
+    increase_percent: 10            # step size when ramping up
+    increase_every_feedback_count: 100  # consider a ramp-up after this many
+                                          # production-mode /feedback calls
+    min_reward_gap_to_increase: 0.0     # only ramp up if mean(reward -
+                                          # baseline_reward) over the SAME
+                                          # circuit_breaker.window is >= this
+                                          # (i.e. not measurably worse than
+                                          # Dijkstra) -- reuses the breaker's
+                                          # own window, no separate one
+    require_consecutive_good_checks: 2  # HYSTERESIS (reviewer feedback): one
+                                          # good window is not enough evidence
+                                          # to raise real-traffic exposure --
+                                          # require this many consecutive
+                                          # passing evaluations in a row before
+                                          # actually increasing. Resets to 0 on
+                                          # any non-passing check.
+    cooldown_checks_after_pause: 3      # HYSTERESIS: after a breaker trip or
+                                          # safety-guard pause, require this
+                                          # many evaluation cycles with
+                                          # learning resumed before ramp-up
+                                          # eligibility returns -- prevents an
+                                          # immediate re-trip/re-ramp
+                                          # oscillation right after recovery.
+  safety_guards:                    # PRODUCTION-ONLY. Independent of the
+                                     # model/reward entirely (reviewer
+                                     # feedback: "don't let the model alone
+                                     # decide everything") -- these are hard,
+                                     # single-sample rule checks that react
+                                     # immediately, unlike the circuit breaker
+                                     # (which needs a whole averaged window
+                                     # and is therefore slower to react).
+    enabled: true
+    max_latency_ms: 150              # if the POST-decision measured delay_ms
+                                      # on the chosen path (from /feedback's
+                                      # link_metrics) exceeds this on even a
+                                      # SINGLE decision, immediately pause
+                                      # production + pull rollout back --
+                                      # don't wait for a window average.
+    max_loss_percent: 5.0            # same trigger, for loss_percent
+    max_pending_backlog: 200         # if STATE["pending_decisions"] (decisions
+                                      # routed but with no /feedback received
+                                      # yet -- e.g. feedback_loop.py/Ryu
+                                      # stopped calling back) grows past this,
+                                      # pause production learning until it
+                                      # drains, independent of reward/latency/
+                                      # loss. BUG FIX: this used to be checked
+                                      # against the WRONG backlog (the
+                                      # feedback_queue below) -- now actually
+                                      # measures pending_decisions, matching
+                                      # what this comment always described.
+    max_feedback_queue_backlog: 500  # separate backlog: feedback THAT HAS
+                                      # ARRIVED but _feedback_worker hasn't
+                                      # processed yet (worker thread falling
+                                      # behind) -- a different failure mode
+                                      # from max_pending_backlog above (that's
+                                      # feedback never arriving at all).
+  checkpoint_every_train_steps: 500   # auto-save a live checkpoint this
+                                        # often (rotates: previous live
+                                        # checkpoint kept as *_prev so a bad
+                                        # live-learned update can be rolled
+                                        # back, per plan step 5.3)
+  checkpoint_dir: "results/models_rl/live"

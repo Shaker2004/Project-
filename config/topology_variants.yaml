@@ -1,0 +1,55 @@
+# =============================================================================
+# topology_variants.yaml
+# -----------------------------------------------------------------------------
+# PART OF THE PROBLEM-3 FIX (see docs/generalization_design.md and
+# docs/code_review_findings.md Round 10): "the current evaluation relies on
+# a small topology and fixed congestion patterns, which weakens
+# generalization."
+#
+# Single source of truth for WHICH topologies the DQN agent is allowed to
+# train on ("train") versus WHICH topologies are reserved for measuring
+# generalization to a network the agent has never seen ("holdout"). Loaded
+# and validated (no overlap, every file exists, every cache_path is unique)
+# by topology/topology_variants.py -- nothing here is read directly by
+# rl/env.py or rl/train_dqn.py, so the existing single-topology workflow
+# (train_dqn.py's default config/topology_config.yaml + config/rl_config.yaml)
+# is completely unaffected by this file's existence. It is only consumed by
+# the NEW rl/train_dqn_multi_topology.py and rl/benchmark_generalization.py.
+#
+# `cutoff_hops` per entry overrides rl_config.yaml's paths.cutoff_hops ONLY
+# for that topology's path-precomputation run (rl/path_precompute.py's
+# --cutoff-hops), because cutoff_hops must scale with a topology's diameter
+# (diameter + 2 margin, the same convention topology_config.yaml's comment
+# already documents) -- a single global value cannot work for both the
+# smallest (diameter 2) and largest (diameter 6) topology in this file. This
+# does NOT change action space size (k_paths stays 3, from rl_config.yaml,
+# for every topology) or any DQN hyperparameter -- only how many hops
+# path_precompute.py is allowed to search before giving up on a candidate.
+# =============================================================================
+
+train:
+  - name: "mesh12"                     # the ORIGINAL topology -- unchanged,
+                                        # kept as one of the training
+                                        # topologies so all prior work
+                                        # (existing precomputed_paths.json,
+                                        # existing single-topology checkpoints
+                                        # under results/models_rl/) stays valid.
+    topo_config: "config/topology_config.yaml"
+    cache_path: "rl/precomputed_paths.json"          # unchanged default path
+    cutoff_hops: 6                                    # unchanged (diameter 4 + 2)
+
+  - name: "mesh6_small"
+    topo_config: "config/topology_config_small.yaml"
+    cache_path: "rl/precomputed_paths_mesh6_small.json"
+    cutoff_hops: 4                                    # diameter 2 + 2
+
+holdout:
+  - name: "mesh16_holdout"
+    topo_config: "config/topology_config_holdout_medium.yaml"
+    cache_path: "rl/precomputed_paths_mesh16_holdout.json"
+    cutoff_hops: 7                                    # diameter 5 + 2
+
+  - name: "mesh20_holdout"
+    topo_config: "config/topology_config_holdout_large.yaml"
+    cache_path: "rl/precomputed_paths_mesh20_holdout.json"
+    cutoff_hops: 8                                    # diameter 6 + 2
