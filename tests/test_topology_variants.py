@@ -15,6 +15,7 @@ test_topology_variants.py -- PART OF THE PROBLEM-3 FIX. Verifies:
 Run: python3 tests/test_topology_variants.py
 """
 import sys
+import pytest
 from pathlib import Path
 
 import networkx as nx
@@ -24,22 +25,25 @@ from topology_variants import load_variants, validate_variants, TopologyVariant,
 from graph_utils import build_circulant_edges
 
 
-def test_real_variants_file_loads_and_validates():
-    variants = load_variants("config/topology_variants.yaml")
-    assert len(variants["train"]) >= 2, "expected at least 2 train topologies"
-    assert len(variants["holdout"]) >= 2, "expected at least 2 holdout topologies"
-    return variants
+@pytest.fixture
+def variants_fixture():
+    return load_variants("config/topology_variants.yaml")
 
 
-def test_no_overlap_between_train_and_holdout(variants):
-    train_configs = {v.topo_config for v in variants["train"]}
-    holdout_configs = {v.topo_config for v in variants["holdout"]}
+def test_real_variants_file_loads_and_validates(variants_fixture):
+    assert len(variants_fixture["train"]) >= 2, "expected at least 2 train topologies"
+    assert len(variants_fixture["holdout"]) >= 2, "expected at least 2 holdout topologies"
+
+
+def test_no_overlap_between_train_and_holdout(variants_fixture):
+    train_configs = {v.topo_config for v in variants_fixture["train"]}
+    holdout_configs = {v.topo_config for v in variants_fixture["holdout"]}
     assert not (train_configs & holdout_configs), \
         f"a topology is listed in BOTH train and holdout: {train_configs & holdout_configs}"
 
 
-def test_every_topology_graph_is_connected_and_biconnected(variants):
-    for v in variants["train"] + variants["holdout"]:
+def test_every_topology_graph_is_connected_and_biconnected(variants_fixture):
+    for v in variants_fixture["train"] + variants_fixture["holdout"]:
         cfg = load_yaml(v.topo_config)
         n = cfg["network"]["num_switches"]
         sl = cfg["switch_links"]
@@ -90,42 +94,15 @@ def test_validator_rejects_missing_topo_config_file():
 
 
 def run():
-    checks = []
-    try:
-        variants = test_real_variants_file_loads_and_validates()
-        checks.append(("real config/topology_variants.yaml loads + validates", True, ""))
-    except Exception as e:
-        checks.append(("real config/topology_variants.yaml loads + validates", False, str(e)))
-        variants = None
-
-    if variants is not None:
-        for name, fn in [
-            ("no overlap between train and holdout", lambda: test_no_overlap_between_train_and_holdout(variants)),
-            ("every topology graph connected + biconnected", lambda: test_every_topology_graph_is_connected_and_biconnected(variants)),
-        ]:
-            try:
-                fn()
-                checks.append((name, True, ""))
-            except Exception as e:
-                checks.append((name, False, str(e)))
-
-    for name, fn in [
-        ("validator rejects synthetic train/holdout overlap", test_validator_rejects_synthetic_overlap),
-        ("validator rejects synthetic cache_path collision", test_validator_rejects_synthetic_cache_path_collision),
-        ("validator rejects missing topo_config file", test_validator_rejects_missing_topo_config_file),
-    ]:
-        try:
-            fn()
-            checks.append((name, True, ""))
-        except Exception as e:
-            checks.append((name, False, str(e)))
-
-    all_ok = True
-    for name, ok, msg in checks:
-        status = "PASS" if ok else "FAIL"
-        print(f"[{status}] {name}" + (f" -- {msg}" if msg else ""))
-        all_ok = all_ok and ok
-    return all_ok
+    variants_obj = load_variants("config/topology_variants.yaml")
+    test_real_variants_file_loads_and_validates(variants_obj)
+    test_no_overlap_between_train_and_holdout(variants_obj)
+    test_every_topology_graph_is_connected_and_biconnected(variants_obj)
+    test_validator_rejects_synthetic_overlap()
+    test_validator_rejects_synthetic_cache_path_collision()
+    test_validator_rejects_missing_topo_config_file()
+    print("All checks PASS")
+    return True
 
 
 if __name__ == "__main__":
